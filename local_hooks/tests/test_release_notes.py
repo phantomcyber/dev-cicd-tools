@@ -3,7 +3,7 @@ import subprocess
 
 import pytest
 
-from local_hooks.release_notes import UNRELEASED_MD_HEADER, check_release_notes
+from local_hooks.release_notes import check_release_notes
 
 
 def write_release_notes(app_dir: Path, content: str) -> None:
@@ -26,6 +26,23 @@ def test_release_notes_accepts_top_level_bullets(tmp_path: Path, content: str):
     check_release_notes(str(tmp_path))
 
 
+@pytest.mark.parametrize(
+    "content",
+    [
+        "",
+        "**Unreleased**\n",
+        "# Breaking Changes\n\n# Features\n\n# Bug Fixes\n",
+        "# Breaking Changes\n\n# Features\n* Add a search action.\n\n# Bug Fixes\n* Fix pagination.\n",
+    ],
+)
+def test_release_notes_accepts_both_formats_without_rewriting(tmp_path: Path, content: str):
+    write_release_notes(tmp_path, content)
+
+    check_release_notes(str(tmp_path))
+
+    assert (tmp_path / "release_notes/unreleased.md").read_text() == content
+
+
 def test_release_notes_command_accepts_canonical_content(tmp_path: Path):
     write_release_notes(tmp_path, "**Unreleased**\n\n* Updated dependencies.\n")
 
@@ -45,6 +62,9 @@ def test_release_notes_command_accepts_canonical_content(tmp_path: Path):
         ),
         ("**Unreleased**\n\nUpdated dependencies.\n", "top-level"),
         ("**Unreleased**\n\n* \n", "top-level"),
+        ("# Features\n* - Nested entry.\n", "repeated list markers"),
+        ("# Bug Fixes\nUnclassified text.\n", "top-level"),
+        ("# Other\n* Unexpected heading.\n", "structured release heading"),
     ],
 )
 def test_release_notes_rejects_noncanonical_content(tmp_path: Path, content: str, error: str):
@@ -54,11 +74,7 @@ def test_release_notes_rejects_noncanonical_content(tmp_path: Path, content: str
         check_release_notes(str(tmp_path))
 
 
-def test_missing_release_notes_file_is_created_and_rejected(tmp_path: Path):
-    release_notes_dir = tmp_path / "release_notes"
-    release_notes_dir.mkdir()
+def test_missing_release_notes_file_is_left_absent(tmp_path: Path):
+    check_release_notes(str(tmp_path))
 
-    with pytest.raises(ValueError, match="empty"):
-        check_release_notes(str(tmp_path))
-
-    assert (release_notes_dir / "unreleased.md").read_text() == f"{UNRELEASED_MD_HEADER}\n"
+    assert not (tmp_path / "release_notes").exists()
