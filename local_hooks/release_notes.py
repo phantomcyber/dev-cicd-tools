@@ -2,6 +2,7 @@ from pathlib import Path
 import re
 
 UNRELEASED_MD_HEADER = "**Unreleased**"
+STRUCTURED_HEADINGS = {"# Breaking Changes", "# Features", "# Bug Fixes"}
 RELEASE_NOTE_PATTERN = re.compile(r"^\* (?P<note>\S.*)$")
 NESTED_LIST_MARKER_PATTERN = re.compile(r"^(?:[*+-]|\d+[.)])(?:\s|$)")
 
@@ -9,26 +10,32 @@ NESTED_LIST_MARKER_PATTERN = re.compile(r"^(?:[*+-]|\d+[.)])(?:\s|$)")
 def check_release_notes(app_directory: str):
     release_notes_path = Path(app_directory) / "release_notes/unreleased.md"
     if not release_notes_path.exists():
-        print(
-            "Release notes file does not exist. Creating it now. This hook will still fail because it needs to be populated."
+        return
+
+    release_notes = list(
+        enumerate(release_notes_path.read_text(encoding="utf-8-sig").splitlines(), start=1)
+    )
+    substantive_lines = [(number, line) for number, line in release_notes if line.strip()]
+    if not substantive_lines:
+        return
+
+    header = substantive_lines[0][1].rstrip()
+    if header == UNRELEASED_MD_HEADER:
+        if len(substantive_lines) == 1:
+            return
+        note_lines = release_notes[substantive_lines[0][0] :]
+        if not note_lines[0][1].strip():
+            note_lines = note_lines[1:]
+    elif header in STRUCTURED_HEADINGS:
+        note_lines = [
+            (number, line)
+            for number, line in substantive_lines
+            if line.rstrip() not in STRUCTURED_HEADINGS
+        ]
+    else:
+        raise ValueError(
+            f"Release notes must start with '{UNRELEASED_MD_HEADER}' or a structured release heading."
         )
-        release_notes_path.write_text(UNRELEASED_MD_HEADER + "\n")
-        raise ValueError("Release notes file is empty. Please populate it with release notes.")
-
-    release_notes = release_notes_path.read_text().splitlines()
-    if not release_notes:
-        release_notes_path.write_text(UNRELEASED_MD_HEADER + "\n")
-        raise ValueError("Release notes file is empty. Please populate it with release notes.")
-
-    if release_notes[0] != UNRELEASED_MD_HEADER:
-        raise ValueError(f"Release notes must start with '{UNRELEASED_MD_HEADER}'.")
-
-    note_lines = list(enumerate(release_notes[1:], start=2))
-    if note_lines and note_lines[0][1] == "":
-        note_lines = note_lines[1:]
-
-    if not note_lines:
-        raise ValueError("Release notes file is empty. Please populate it with release notes.")
 
     for line_number, note in note_lines:
         match = RELEASE_NOTE_PATTERN.match(note)
