@@ -135,3 +135,40 @@ def test_app_with_pip_dependencies(flags, app_dir):
     if "pip313_dependencies" in actual:
         for whl in actual["pip313_dependencies"]["wheel"]:
             assert os.path.exists(os.path.join(app_dir, whl["input_file"]))
+
+
+@pytest.mark.parametrize("resolver_exit_code", [0, 1])
+def test_packager_preserves_existing_arm_override(tmp_path, monkeypatch, resolver_exit_code):
+    from local_hooks import package_app_dependencies as packager
+
+    metadata = tmp_path / "fixture.json"
+    key = "pip313_dependencies"
+    intel = "fixturedep-1.0-cp313-cp313-manylinux_2_28_x86_64.whl"
+    arm = "fixturedep-1.0-cp313-cp313-manylinux_2_28_aarch64.whl"
+    intel_path = f"wheels/py313/{intel}"
+    arm_path = f"wheels/py313/{arm}"
+    record = {"module": "fixturedep", "input_file": intel_path, "input_file_aarch64": arm_path}
+    manifest = {"python_version": "3.13", key: {"wheel": [record]}}
+    metadata.write_text(json.dumps(manifest))
+    (tmp_path / "requirements.txt").write_text("fixturedep\n")
+    (tmp_path / "wheels" / "py313").mkdir(parents=True)
+    (tmp_path / intel_path).touch()
+    (tmp_path / arm_path).touch()
+    before = metadata.read_bytes()
+    monkeypatch.setattr("sys.argv", ["package-app-dependencies", str(tmp_path), "pip", key])
+
+    def resolve(command, *, env):
+        constraint = Path(command[command.index("--constraint") + 1])
+        assert constraint.read_text() == "fixturedep==1.0\n"
+        if resolver_exit_code == 0:
+            target = Path(command[command.index("-w") + 1])
+            (target / intel).touch()
+        return subprocess.CompletedProcess(command, resolver_exit_code)
+
+    monkeypatch.setattr(packager.subprocess, "run", resolve)
+    assert packager.main() == (1 if resolver_exit_code else None)
+    if resolver_exit_code:
+        assert metadata.read_bytes() == before
+    assert json.loads(metadata.read_text()) == manifest
+    assert (tmp_path / intel_path).is_file()
+    assert (tmp_path / arm_path).is_file()

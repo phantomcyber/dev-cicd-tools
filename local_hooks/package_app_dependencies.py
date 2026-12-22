@@ -21,6 +21,8 @@ import sys
 from collections import namedtuple
 from enum import Enum, unique
 
+from packaging.utils import canonicalize_name, parse_wheel_filename
+
 import logging
 
 logging.basicConfig(
@@ -59,7 +61,9 @@ IGNORED_WHEELS = [
 ]
 
 Wheel = namedtuple("Wheel", ["file_name", "distribution", "python_version", "platform"])
-AppJsonWheelEntry = namedtuple("AppJsonWheel", ["module", "input_file"])
+AppJsonWheelEntry = namedtuple(
+    "AppJsonWheel", ["module", "input_file", "input_file_aarch64"], defaults=[None]
+)
 
 
 @unique
@@ -242,8 +246,21 @@ def _update_app_json(app_json, pip_dependencies_key, wheel_entries, app_dir):
 
     https://docs.splunk.com/Documentation/Phantom/4.10.7/DevelopApps/Metadata#Specifying_pip_dependencies
     """
+    architecture_overrides = {
+        entry.module: entry.input_file_aarch64
+        for entry in _parse_pip_dependency_wheels(app_json, pip_dependencies_key)
+        if entry.input_file_aarch64 is not None
+    }
     wheel_paths = [
-        {"module": w.module, "input_file": w.input_file}
+        {
+            "module": w.module,
+            "input_file": w.input_file,
+            **(
+                {"input_file_aarch64": architecture_overrides[w.module]}
+                if w.module in architecture_overrides
+                else {}
+            ),
+        }
         for w in sorted(wheel_entries, key=lambda w: w.module)
     ]
 
@@ -257,8 +274,31 @@ def _update_app_json(app_json, pip_dependencies_key, wheel_entries, app_dir):
 def _parse_pip_dependency_wheels(app_json, pip_dependency_key):
     pip_dependencies = app_json.content.get(pip_dependency_key, {"wheel": []})
     return [
-        AppJsonWheelEntry(w["module"], w["input_file"]) for w in pip_dependencies.get("wheel", [])
+        AppJsonWheelEntry(w["module"], w["input_file"], w.get("input_file_aarch64"))
+        for w in pip_dependencies.get("wheel", [])
     ]
+
+
+def _architecture_constraints(wheel_entries):
+    constraints = []
+    for entry in wheel_entries:
+        if entry.input_file_aarch64 is None:
+            continue
+        name, version, _, _ = parse_wheel_filename(pathlib.PurePosixPath(entry.input_file).name)
+        arm_name, arm_version, _, arm_tags = parse_wheel_filename(
+            pathlib.PurePosixPath(entry.input_file_aarch64).name
+        )
+        if name != canonicalize_name(entry.module) or (name, version) != (arm_name, arm_version):
+            raise ValueError(
+                f"Default and ARM64 wheels must match the name and version of {entry.module}"
+            )
+        if not all(
+            tag.platform.startswith("manylinux") and tag.platform.endswith("_aarch64")
+            for tag in arm_tags
+        ):
+            raise ValueError(f"Expected a manylinux aarch64 wheel for {entry.module}")
+        constraints.append(f"{name}=={version}\n")
+    return "".join(constraints)
 
 
 def _copy_new_wheels(new_wheels, new_wheels_dir, app_dir):
@@ -351,11 +391,33 @@ def main():
         for sub_dir in os.listdir(wheels_dir):
             local_wheel_dirs.extend(["-f", os.path.join(wheels_dir, sub_dir)])
 
+        app_json = _load_app_json(app_dir)
+        existing_app_json_wheel_entries = _parse_pip_dependency_wheels(
+            app_json, pip_dependencies_key
+        )
+        constraints = _architecture_constraints(existing_app_json_wheel_entries)
+        constraint_args = []
+        if constraints:
+            constraints_file = pathlib.Path(temp_dir) / "architecture-constraints.txt"
+            constraints_file.write_text(constraints)
+            constraint_args = ["--constraint", str(constraints_file)]
+
         build_result = subprocess.run(
-            [pip_path, "wheel", "-w", temp_dir, "-r", requirements_file, *local_wheel_dirs],
+            [
+                pip_path,
+                "wheel",
+                "-w",
+                temp_dir,
+                "-r",
+                requirements_file,
+                *local_wheel_dirs,
+                *constraint_args,
+            ],
             env=_subprocess_env_without_pythonpath(),
         )
 
+        if constraints:
+            constraints_file.unlink()
         if build_result.returncode != 0:
             logger.error(
                 "Failed to build wheels from requirements.txt. "
@@ -366,15 +428,8 @@ def main():
                 "container, making sure to first install any required development libraries. If you are unable "
                 "to build a required dependency for your app, please raise an issue in the app repo for further assistance."
             )
-            return
+            return 1 if constraints else None
 
-        # Some apps may have different dependencies for Python3 versions, and
-        # we don't want to override the wheels for the Python version we aren't building for
-        app_json = _load_app_json(app_dir)
-
-        existing_app_json_wheel_entries = _parse_pip_dependency_wheels(
-            app_json, pip_dependencies_key
-        )
         existing_wheel_paths = set(w.input_file for w in existing_app_json_wheel_entries)
 
         wheel_file_names = set(os.listdir(temp_dir))
@@ -438,6 +493,7 @@ def main():
         _update_app_json(app_json, pip_dependencies_key, updated_app_json_wheel_entries, app_dir)
     except Exception:
         logger.exception("Unexpected error")
+        return 1
     finally:
         shutil.rmtree(temp_dir)
 
