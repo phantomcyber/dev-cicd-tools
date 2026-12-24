@@ -18,6 +18,23 @@ PRE_COMMIT_DIR = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
 logging.getLogger().setLevel(logging.INFO)
 
 
+def test_app_parser_discovers_files_under_hidden_parent(tmp_path: Path):
+    app_dir = tmp_path / ".workspace" / "connector"
+    connector = app_dir / "connector.py"
+    helper = app_dir / "helpers" / "helper.py"
+    cached = app_dir / ".cache" / "generated.py"
+    hidden_file = app_dir / ".local.py"
+
+    for path in (connector, helper, cached, hidden_file):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.touch()
+
+    assert {Path(path) for path in AppParser(app_dir).filepaths} == {
+        connector.resolve(),
+        helper.resolve(),
+    }
+
+
 def test_python_version_array_is_rewritten_for_splunkbase(tmp_path: Path):
     app_json_path = tmp_path / "app.json"
     app_json_path.write_text(json.dumps({"python_version": ["3.9", "3.13"]}) + "\n")
