@@ -1,7 +1,6 @@
 import ast
 import json
 import os
-import re
 
 from packaging.version import Version
 
@@ -46,10 +45,13 @@ class AppParser:
             f for f in self.excludes if not any(f.endswith(ext) for ext in APP_EXTS)
         )
 
-        for dirpath, _, file_lst in os.walk(self._app_code_dir):
-            if not re.search(r"/\.", dirpath):
-                for file in (f for f in file_lst if not (f in safe_excludes or f.startswith("."))):
-                    files.append(os.path.realpath(os.path.join(dirpath, file)))
+        for dirpath, subdirs, filenames in os.walk(self._app_code_dir):
+            # Prune hidden children without inspecting the app root's parents.
+            subdirs[:] = [name for name in subdirs if not name.startswith(".")]
+            for filename in filenames:
+                if filename in safe_excludes or filename.startswith("."):
+                    continue
+                files.append(os.path.realpath(os.path.join(dirpath, filename)))
         return files
 
     @cached_property
