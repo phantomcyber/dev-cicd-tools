@@ -36,6 +36,16 @@ COPYRIGHT_REGEX = re.compile(
 )
 
 
+COPYRIGHT_HOLDER_REGEX = re.compile(
+    r"Copyright[ \t]*(?:\(c\))?[ \t]*"
+    r"(?:(?P<leading_years>\d{4}(?:-\d{4})?)[, \t]+)?"
+    r"(?P<holder>.+?)"
+    r"(?:,[ \t]*(?P<trailing_years>\d{4}(?:-\d{4})?))?"
+    r"(?:[ \t]+All rights reserved\.?)?[ \t]*",
+    re.IGNORECASE,
+)
+
+
 def update_copyright_years(copyright_match: str) -> str:
     current_year = str(datetime.now().year)
     years = re.findall(r"(\d{4})", copyright_match)
@@ -53,6 +63,23 @@ def update_copyright_years(copyright_match: str) -> str:
         return copyright_match
 
     return re.sub(r"\d{4}", f"{start_year}-{current_year}", copyright_match)
+
+
+def normalize_holder(holder: str) -> str:
+    return " ".join(holder.replace(",", " ").casefold().strip().rstrip(".").split())
+
+
+def update_registered_copyright(notice: str, copyright_register: str) -> str:
+    match = COPYRIGHT_HOLDER_REGEX.fullmatch(notice.rstrip("\r\n"))
+    if not match or normalize_holder(match["holder"]) != normalize_holder(copyright_register):
+        return notice
+
+    year_group = "leading_years" if match["leading_years"] else "trailing_years"
+    if not match[year_group]:
+        return notice
+
+    start, end = match.span(year_group)
+    return notice[:start] + update_copyright_years(match[year_group]) + notice[end:]
 
 
 def get_apache_header(copyright_register: str, extension: str) -> str:
@@ -102,7 +129,9 @@ def update_file_copyright(file_path: Path, copyright_register: str) -> bool:
             if "license" in data:
                 match = COPYRIGHT_REGEX.match(data["license"])
                 if match:
-                    updated_copyright = update_copyright_years(match.group("copyright"))
+                    updated_copyright = update_registered_copyright(
+                        match.group("copyright"), copyright_register
+                    )
                     if updated_copyright != match.group("copyright"):
                         data["license"] = updated_copyright
                         with open(file_path, "w") as f:
@@ -118,7 +147,7 @@ def update_file_copyright(file_path: Path, copyright_register: str) -> bool:
     updated = False
     has_copyright = False
 
-    with open(file_path) as f:
+    with open(file_path, newline="") as f:
         lines = f.readlines()
 
     for line in lines:
@@ -139,7 +168,9 @@ def update_file_copyright(file_path: Path, copyright_register: str) -> bool:
     for line in lines:
         match = COPYRIGHT_REGEX.match(line)
         if match:
-            updated_copyright = update_copyright_years(match.group("copyright"))
+            updated_copyright = update_registered_copyright(
+                match.group("copyright"), copyright_register
+            )
             new_line = line.replace(match.group("copyright"), updated_copyright)
             if new_line != line:
                 updated = True
@@ -148,7 +179,7 @@ def update_file_copyright(file_path: Path, copyright_register: str) -> bool:
             updated_lines.append(line)
 
     if updated:
-        with open(file_path, "w") as f:
+        with open(file_path, "w", newline="") as f:
             f.writelines(updated_lines)
 
     return updated
