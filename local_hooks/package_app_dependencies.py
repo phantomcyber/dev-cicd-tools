@@ -4,7 +4,7 @@ folder of the app repo, and updates the app's JSON config specifying any generat
 dependencies.
 
 NOTE: If running this script with the --repair_wheels flag, make sure the script is executed from
-a manylinux2014_x86_64 container https://github.com/pypa/manylinux
+a manylinux container for the target architecture https://github.com/pypa/manylinux
 """
 
 import argparse
@@ -159,7 +159,7 @@ def _should_package_pip_dependency_key(app_dir, pip_dependencies_key):
     return runtime_dependency_keys.get(python_version, pip_dependencies_key) == pip_dependencies_key
 
 
-def _repair_wheels(wheels_to_check, all_wheels, wheels_dir):
+def _repair_wheels(wheels_to_check, all_wheels, wheels_dir, platform=PLATFORM):
     """
     Uses auditwheel to 1) check for platform wheels depending on external binary dependencies
     and 2) bundle external binary dependencies into the platform wheels in necessary. Repaired
@@ -184,7 +184,7 @@ def _repair_wheels(wheels_to_check, all_wheels, wheels_dir):
             logger.info("Skipping non-platform wheel %s", whl)
         else:
             repair_result = subprocess.run(
-                ["auditwheel", "repair", whl_path, "--plat", PLATFORM, "-w", repaired_wheels_dir]
+                ["auditwheel", "repair", whl_path, "--plat", platform, "-w", repaired_wheels_dir]
             )
             if repair_result.returncode != 0:
                 logger.warning("Failed to repair platform wheel %s", whl)
@@ -246,26 +246,20 @@ def _update_app_json(app_json, pip_dependencies_key, wheel_entries, app_dir):
 
     https://docs.splunk.com/Documentation/Phantom/4.10.7/DevelopApps/Metadata#Specifying_pip_dependencies
     """
-    architecture_overrides = {
-        entry.module: entry.input_file_aarch64
-        for entry in _parse_pip_dependency_wheels(app_json, pip_dependencies_key)
-        if entry.input_file_aarch64 is not None
+    app_json.content[pip_dependencies_key] = {
+        "wheel": [_wheel_record(entry) for entry in sorted(wheel_entries, key=lambda w: w.module)]
     }
-    wheel_paths = [
-        {
-            "module": w.module,
-            "input_file": w.input_file,
-            **(
-                {"input_file_aarch64": architecture_overrides[w.module]}
-                if w.module in architecture_overrides
-                else {}
-            ),
-        }
-        for w in sorted(wheel_entries, key=lambda w: w.module)
-    ]
+    _write_app_json(app_json, app_dir)
 
-    app_json.content[pip_dependencies_key] = {"wheel": wheel_paths}
 
+def _wheel_record(entry):
+    record = {"module": entry.module, "input_file": entry.input_file}
+    if entry.input_file_aarch64:
+        record["input_file_aarch64"] = entry.input_file_aarch64
+    return record
+
+
+def _write_app_json(app_json, app_dir):
     with open(os.path.join(app_dir, app_json.file_name), "w") as out:
         json.dump(app_json.content, out, indent=APP_JSON_INDENT)
         out.write("\n")
@@ -346,10 +340,8 @@ def _remove_unreferenced_wheel_paths(
     """
     Removes wheels from the app directory that will no longer be referenced by in app JSON.
     """
-    all_referenced_wheel_paths = set(
-        itertools.chain(
-            new_wheel_paths, iter(w.input_file for w in wheel_entries_for_other_py_versions)
-        )
+    all_referenced_wheel_paths = set(new_wheel_paths) | _wheel_paths(
+        wheel_entries_for_other_py_versions
     )
     for path in existing_wheel_paths:
         if path not in all_referenced_wheel_paths:
@@ -359,6 +351,133 @@ def _remove_unreferenced_wheel_paths(
                 logger.warning("%s does not exist!", path)
                 continue
             os.remove(os.path.join(app_dir, path))
+
+
+def _wheel_paths(entries):
+    return {
+        path for entry in entries for path in (entry.input_file, entry.input_file_aarch64) if path
+    }
+
+
+def _read_wheels(directory):
+    wheels = set()
+    for path in pathlib.Path(directory).glob("*.whl"):
+        match = WHEEL_PATTERN.fullmatch(path.name)
+        if not match:
+            raise ValueError(f"Unexpected wheel filename: {path.name}")
+        wheel = Wheel(path.name, match["distribution"], match["python_version"], match["platform"])
+        if wheel.distribution not in IGNORED_WHEELS:
+            wheels.add(wheel)
+    return wheels
+
+
+def _build_wheels(app_dir, pip_path, output, constraints):
+    wheel_dirs = [
+        value
+        for directory in sorted(pathlib.Path(app_dir, "wheels").glob("*/"))
+        if directory.is_dir()
+        for value in ("-f", str(directory))
+    ]
+    constraint_file = pathlib.Path(output, "constraints.txt")
+    command = [pip_path, "wheel", "-w", output, "-r", f"{app_dir}/requirements.txt", *wheel_dirs]
+    if constraints:
+        constraint_file.write_text(constraints)
+        command.extend(["--constraint", constraint_file])
+    try:
+        subprocess.run(command, check=True, env=_subprocess_env_without_pythonpath())
+    finally:
+        constraint_file.unlink(missing_ok=True)
+    return _read_wheels(output)
+
+
+def _wheel_version(wheel):
+    return parse_wheel_filename(wheel.file_name)[1]
+
+
+def _stage_linux_wheels(args):
+    output = args.wheel_output
+    output.mkdir(parents=True)
+    constraints = ""
+    if args.match_wheels:
+        constraints = "".join(
+            f"{wheel.distribution}=={_wheel_version(wheel)}\n"
+            for wheel in sorted(_read_wheels(args.match_wheels))
+        )
+    try:
+        wheels = _build_wheels(args.app_dir, args.pip_path, output, constraints)
+    except subprocess.CalledProcessError as error:
+        logger.error("Failed to build %s wheels for %s", args.platform, args.pip_dependencies_key)
+        return error.returncode
+
+    # Reuse bundled platform wheels, including manually built dependencies.
+    entries = _parse_pip_dependency_wheels(_load_app_json(args.app_dir), args.pip_dependencies_key)
+    bundled = {pathlib.Path(path).name for path in _wheel_paths(entries)}
+    new_native_wheels = {w for w in wheels if w.platform != "any" and w.file_name not in bundled}
+    _repair_wheels(new_native_wheels, wheels, output, args.platform)
+
+    # A wheel built from source must be repaired before it can be used on SOAR.
+    for wheel in wheels:
+        if wheel.platform != "any" and not all(
+            tag.platform.startswith("manylinux")
+            and tag.platform.endswith(args.platform.removeprefix("manylinux_2_28"))
+            for tag in parse_wheel_filename(wheel.file_name)[3]
+        ):
+            raise ValueError(f"{wheel.file_name} is not a {args.platform} wheel")
+    return 0
+
+
+def _linux_wheel_pairs(x86_dir, arm_dir):
+    if not x86_dir.is_dir() or not arm_dir.is_dir():
+        raise ValueError(f"Expected both x86_64 and ARM64 builds for {x86_dir.name}")
+    x86 = {canonicalize_name(w.distribution): w for w in _read_wheels(x86_dir)}
+    arm = {canonicalize_name(w.distribution): w for w in _read_wheels(arm_dir)}
+    if x86.keys() != arm.keys():
+        names = ", ".join(sorted(x86.keys() ^ arm.keys()))
+        raise ValueError(f"SOAR needs a default and ARM64 wheel for each dependency: {names}")
+    for name, x86_wheel in sorted(x86.items()):
+        arm_wheel = arm[name]
+        if _wheel_version(x86_wheel) != _wheel_version(arm_wheel):
+            raise ValueError(f"x86_64 and ARM64 resolved different versions of {name}")
+        yield x86_wheel, arm_wheel
+
+
+def install_linux_wheels(app_dir, output):
+    """Write both architectures to the manifest after both builds succeed."""
+    app_json = _load_app_json(app_dir)
+    output = pathlib.Path(output)
+    previous_paths = _wheel_paths(
+        entry
+        for key in PipDependency
+        for entry in _parse_pip_dependency_wheels(app_json, key.value)
+    )
+    builds = []
+    for key in (PipDependency.PYTHON3_9.value, PipDependency.PYTHON3_13.value):
+        if _should_package_pip_dependency_key(app_dir, key):
+            x86_dir, arm_dir = output / "x86_64" / key, output / "aarch64" / key
+            builds.append((key, x86_dir, arm_dir, list(_linux_wheel_pairs(x86_dir, arm_dir))))
+
+    for key, x86_dir, arm_dir, pairs in builds:
+        x86_wheels = [x86 for x86, _ in pairs]
+        x86_paths = _copy_new_wheels(x86_wheels, x86_dir, app_dir)
+        arm_overrides = [
+            arm for x86, arm in pairs if x86.platform != "any" or arm.platform != "any"
+        ]
+        arm_paths = dict(
+            zip(arm_overrides, _copy_new_wheels(arm_overrides, arm_dir, app_dir), strict=True)
+        )
+        entries = [
+            AppJsonWheelEntry(x86.distribution, path, arm_paths.get(arm))
+            for (x86, arm), path in zip(pairs, x86_paths, strict=True)
+        ]
+        app_json.content[key] = {"wheel": [_wheel_record(entry) for entry in entries]}
+
+    _write_app_json(app_json, app_dir)
+    retained_paths = _wheel_paths(
+        entry
+        for key in PipDependency
+        for entry in _parse_pip_dependency_wheels(app_json, key.value)
+    )
+    _remove_unreferenced_wheel_paths(app_dir, previous_paths, retained_paths, ())
 
 
 def main():
@@ -374,6 +493,9 @@ def main():
         args.pip_dependencies_key,
     )
 
+    if args.wheel_output:
+        return _stage_linux_wheels(args)
+
     wheels_dir, requirements_file = f"{app_dir}/wheels", f"{app_dir}/requirements.txt"
     pathlib.Path(wheels_dir).mkdir(exist_ok=True)
     logger.info(
@@ -387,62 +509,11 @@ def main():
     os.mkdir(temp_dir)
 
     try:
-        local_wheel_dirs = []
-        for sub_dir in os.listdir(wheels_dir):
-            local_wheel_dirs.extend(["-f", os.path.join(wheels_dir, sub_dir)])
-
         app_json = _load_app_json(app_dir)
-        existing_app_json_wheel_entries = _parse_pip_dependency_wheels(
-            app_json, pip_dependencies_key
-        )
-        constraints = _architecture_constraints(existing_app_json_wheel_entries)
-        constraint_args = []
-        if constraints:
-            constraints_file = pathlib.Path(temp_dir) / "architecture-constraints.txt"
-            constraints_file.write_text(constraints)
-            constraint_args = ["--constraint", str(constraints_file)]
-
-        build_result = subprocess.run(
-            [
-                pip_path,
-                "wheel",
-                "-w",
-                temp_dir,
-                "-r",
-                requirements_file,
-                *local_wheel_dirs,
-                *constraint_args,
-            ],
-            env=_subprocess_env_without_pythonpath(),
-        )
-
-        if constraints:
-            constraints_file.unlink()
-        if build_result.returncode != 0:
-            logger.error(
-                "Failed to build wheels from requirements.txt. "
-                "This typically occurs when you have a version conflict in requirements.txt or "
-                "you depend on a library requiring external development libraries (eg, python-ldap). "
-                "In the former case, please resolve any version conflicts before re-running this script. "
-                "In the latter case, please manually build the library in a manylinux https://github.com/pypa/manylinux "
-                "container, making sure to first install any required development libraries. If you are unable "
-                "to build a required dependency for your app, please raise an issue in the app repo for further assistance."
-            )
-            return 1 if constraints else None
-
-        existing_wheel_paths = set(w.input_file for w in existing_app_json_wheel_entries)
-
-        wheel_file_names = set(os.listdir(temp_dir))
-        all_built_wheels = set(
-            Wheel(
-                m.group(), m.group("distribution"), m.group("python_version"), m.group("platform")
-            )
-            for m in (WHEEL_PATTERN.match(f) for f in wheel_file_names)
-        )
-
-        # At this point, `all_built_wheels` has every dependency from requirements.txt, and all of their dependencies.
-        # This is the perfect time to filter out all of the wheels that we don't want to include.
-        all_built_wheels = set(w for w in all_built_wheels if w.distribution not in IGNORED_WHEELS)
+        existing_entries = _parse_pip_dependency_wheels(app_json, pip_dependencies_key)
+        constraints = _architecture_constraints(existing_entries)
+        all_built_wheels = _build_wheels(app_dir, pip_path, temp_dir, constraints)
+        existing_wheel_paths = {wheel.input_file for wheel in existing_entries}
 
         updated_app_json_wheel_entries = []
 
@@ -462,7 +533,7 @@ def main():
             # Remove any platform wheels for dependencies that we just built, but check for any
             # existing wheels for these given dependencies - we won't replace them
             existing_platform_wheel_entries = _remove_platform_wheels(
-                all_built_wheels, temp_dir, existing_app_json_wheel_entries
+                all_built_wheels, temp_dir, existing_entries
             )
 
             # Ensure the entries in the app JSON for the existing wheels don't get overwritten
@@ -490,7 +561,14 @@ def main():
         logger.info("Updating app json with latest dependencies...")
         for pair in zip(all_built_wheels, new_wheel_paths):
             updated_app_json_wheel_entries.append(AppJsonWheelEntry(pair[0].distribution, pair[1]))
-        _update_app_json(app_json, pip_dependencies_key, updated_app_json_wheel_entries, app_dir)
+        overrides = {entry.module: entry.input_file_aarch64 for entry in existing_entries}
+        updated_entries = [
+            entry._replace(input_file_aarch64=overrides.get(entry.module))
+            for entry in updated_app_json_wheel_entries
+        ]
+        _update_app_json(app_json, pip_dependencies_key, updated_entries, app_dir)
+    except subprocess.CalledProcessError:
+        return 1 if constraints else None
     except Exception:
         logger.exception("Unexpected error")
         return 1
@@ -513,6 +591,11 @@ def parse_args():
         action="store_true",
         help="Whether to repair platform wheels with auditwheel",
     )
+    parser.add_argument("--platform", default=PLATFORM, help="Platform to pass to auditwheel")
+    parser.add_argument(
+        "--wheel-output", type=pathlib.Path, help="Stage wheels without updating the app"
+    )
+    parser.add_argument("--match-wheels", type=pathlib.Path, help="Resolve at these wheel versions")
     return parser.parse_args()
 
 

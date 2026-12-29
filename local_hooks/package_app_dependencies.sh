@@ -5,28 +5,39 @@ APP_DIR=$(pwd)
 PY39_BIN="/opt/python/cp39-cp39/bin"
 PY313_BIN="/opt/python/cp313-cp313/bin"
 
-# If we're not in a docker container, push ourselves into one and execute the script there
-if ! "${PY313_BIN}/python" --version &>/dev/null; then
+if [[ "${1:-}" != "--build-linux-wheels" ]]; then
 	if ! docker info &>/dev/null; then
 		echo 'Please ensure Docker is installed and running on your machine'
 		exit 1
 	fi
 
-	IMAGE="quay.io/pypa/manylinux_2_28_x86_64"
+	OUTPUT=$(mktemp -d "${TMPDIR:-/tmp}/soar-wheels.XXXXXX")
+	trap 'rm -rf "$OUTPUT"' EXIT
 	script_name=$(basename "$0")
 	PY_SITE=$(python -c 'import site; print(site.getsitepackages()[0])')
 
-	# Run this script inside a manylinux Docker container
-	exec docker run \
-		--rm \
-		-v "$APP_DIR":/src \
-		-v "$(dirname "$0")":/srv/local_hooks \
-		-v "$PY_SITE":/site-packages \
-		-e "PYTHONPATH=/srv:/site-packages" \
-		-w /src \
-		"$IMAGE" \
-		/bin/bash -c "/srv/local_hooks/$script_name"
+	build_linux_wheels() {
+		local platform="$1"
+		local architecture="$2"
+		docker run --rm --platform "linux/$platform" --user "$(id -u):$(id -g)" \
+			-v "$APP_DIR":/src \
+			-v "$OUTPUT":/output \
+			-v "$(dirname "$0")":/srv/local_hooks \
+			-v "$PY_SITE":/site-packages \
+			-e "HOME=/tmp" \
+			-e "PYTHONPATH=/srv:/site-packages" \
+			-w /src \
+			"quay.io/pypa/manylinux_2_28_$architecture" \
+			/bin/bash "/srv/local_hooks/$script_name" --build-linux-wheels "$architecture"
+	}
+
+	build_linux_wheels amd64 x86_64
+	build_linux_wheels arm64 aarch64
+	python -c 'import sys; from local_hooks.package_app_dependencies import install_linux_wheels; install_linux_wheels(*sys.argv[1:])' "$APP_DIR" "$OUTPUT"
+	exit
 fi
+
+architecture="$2"
 
 export PATH="$PY39_BIN:$PY313_BIN:$PATH"
 
@@ -79,8 +90,13 @@ package_dependencies() {
 		return
 	fi
 
-	env -u PYTHONPATH "$pip_path" install pip-tools
-	run_packager . "$pip_path" "$dependency_key" --repair-wheels
+	local output="/output/$architecture/$dependency_key"
+	local -a match_wheels=()
+	if [[ "$architecture" == aarch64 ]]; then
+		match_wheels=(--match-wheels "/output/x86_64/$dependency_key")
+	fi
+	run_packager . "$pip_path" "$dependency_key" --repair-wheels \
+		--platform "manylinux_2_28_$architecture" --wheel-output "$output" "${match_wheels[@]}"
 }
 
 package_dependencies "$py39_deps" "$(which pip3.9)"
