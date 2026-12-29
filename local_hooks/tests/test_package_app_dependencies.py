@@ -35,7 +35,7 @@ def test_package_wrapper_mounts_source_as_importable_local_hooks_package():
 
     assert '-v "$(dirname "$0")":/srv/local_hooks' in wrapper
     assert '-e "PYTHONPATH=/srv:/site-packages"' in wrapper
-    assert '/bin/bash -c "/srv/local_hooks/$script_name"' in wrapper
+    assert '/bin/bash "/srv/local_hooks/$script_name"' in wrapper
 
 
 def test_package_wrapper_respects_explicit_python_runtime(tmp_path):
@@ -89,52 +89,35 @@ def app_dir(request):
     return app_dir
 
 
-@pytest.mark.parametrize(
-    "flags", [[], ["-d", "./Dockerfile.wheels"], ["-i", "quay.io/pypa/manylinux2014_x86_64"]]
-)
-def test_app_with_pip_dependencies(flags, app_dir):
+def test_app_with_pip_dependencies(app_dir):
     app_json = os.path.join(app_dir, "app.json")
     expected_app_json = os.path.join(app_dir, "expected_app_json.out")
     expected_app_json_2 = os.path.join(app_dir, "expected_app_json_2.out")
 
     result = subprocess.run(
-        [os.path.join(PRE_COMMIT_DIR, "package_app_dependencies.sh"), *flags],
+        [os.path.join(PRE_COMMIT_DIR, "package_app_dependencies.sh")],
         cwd=app_dir,
         capture_output=True,
     )
     print(result.stderr.decode())
     assert result.returncode == 0
 
-    if os.path.exists(expected_app_json_2):
-        with (
-            open(app_json) as actual_f,
-            open(expected_app_json) as expected_f,
-            open(expected_app_json_2) as expected_f_2,
-        ):
-            actual = json.load(actual_f)
-            expected = json.load(expected_f)
-            expected_2 = json.load(expected_f_2)
-            print(f"Actual: {actual}")
-            print(f"Expected: {expected}")
-            print(f"Expected 2: {expected_2}")
+    actual = json.loads(Path(app_json).read_text())
+    expected = [json.loads(Path(expected_app_json).read_text())]
+    if Path(expected_app_json_2).exists():
+        expected.append(json.loads(Path(expected_app_json_2).read_text()))
 
-        assert actual == expected or actual == expected_2
-    else:
-        with open(app_json) as actual_f, open(expected_app_json) as expected_f:
-            actual = json.load(actual_f)
-            expected = json.load(expected_f)
-
-        assert actual == expected
-
-    # Check that all wheel files exist for pip39_dependencies
-    if "pip39_dependencies" in actual:
-        for whl in actual["pip39_dependencies"]["wheel"]:
-            assert os.path.exists(os.path.join(app_dir, whl["input_file"]))
-
-    # Check that all wheel files exist for pip313_dependencies
-    if "pip313_dependencies" in actual:
-        for whl in actual["pip313_dependencies"]["wheel"]:
-            assert os.path.exists(os.path.join(app_dir, whl["input_file"]))
+    for key in ("pip39_dependencies", "pip313_dependencies"):
+        for wheel in actual[key]["wheel"]:
+            assert Path(app_dir, wheel["input_file"]).is_file()
+            arm_path = wheel.pop("input_file_aarch64", None)
+            if wheel["input_file"].endswith("-none-any.whl"):
+                assert arm_path is None
+            else:
+                assert arm_path is not None
+                assert arm_path.endswith("_aarch64.whl")
+                assert Path(app_dir, arm_path).is_file()
+    assert actual in expected
 
 
 @pytest.mark.parametrize("resolver_exit_code", [0, 1])
@@ -157,12 +140,14 @@ def test_packager_preserves_existing_arm_override(tmp_path, monkeypatch, resolve
     before = metadata.read_bytes()
     monkeypatch.setattr("sys.argv", ["package-app-dependencies", str(tmp_path), "pip", key])
 
-    def resolve(command, *, env):
+    def resolve(command, *, check, env):
         constraint = Path(command[command.index("--constraint") + 1])
         assert constraint.read_text() == "fixturedep==1.0\n"
-        if resolver_exit_code == 0:
-            target = Path(command[command.index("-w") + 1])
-            (target / intel).touch()
+        assert check
+        if resolver_exit_code:
+            raise subprocess.CalledProcessError(resolver_exit_code, command)
+        target = Path(command[command.index("-w") + 1])
+        (target / intel).touch()
         return subprocess.CompletedProcess(command, resolver_exit_code)
 
     monkeypatch.setattr(packager.subprocess, "run", resolve)
@@ -172,3 +157,55 @@ def test_packager_preserves_existing_arm_override(tmp_path, monkeypatch, resolve
     assert json.loads(metadata.read_text()) == manifest
     assert (tmp_path / intel_path).is_file()
     assert (tmp_path / arm_path).is_file()
+
+
+@pytest.mark.parametrize("arm_version", ["2.0", "1.0"])
+def test_install_linux_wheels_updates_a_pair_or_keeps_the_previous_package(tmp_path, arm_version):
+    from local_hooks.package_app_dependencies import install_linux_wheels
+
+    key = "pip313_dependencies"
+    app_dir = tmp_path / "app"
+    wheels = app_dir / "wheels" / "py313"
+    wheels.mkdir(parents=True)
+    old_x86 = "fixturedep-1.0-cp313-cp313-manylinux_2_28_x86_64.whl"
+    old_arm = "fixturedep-1.0-cp313-cp313-manylinux_2_28_aarch64.whl"
+    (wheels / old_x86).touch()
+    (wheels / old_arm).touch()
+    old_entry = {
+        "module": "fixturedep",
+        "input_file": f"wheels/py313/{old_x86}",
+        "input_file_aarch64": f"wheels/py313/{old_arm}",
+    }
+    metadata = app_dir / "app.json"
+    before = json.dumps({"python_version": "3.13", key: {"wheel": [old_entry]}})
+    metadata.write_text(before)
+
+    output = tmp_path / "builds"
+    new_x86 = "fixturedep-2.0-cp313-cp313-manylinux_2_28_x86_64.whl"
+    new_arm = f"fixturedep-{arm_version}-cp313-cp313-manylinux_2_28_aarch64.whl"
+    for architecture, name in [("x86_64", new_x86), ("aarch64", new_arm)]:
+        stage = output / architecture / key
+        stage.mkdir(parents=True)
+        (stage / name).touch()
+        (stage / "puredep-1.0-py3-none-any.whl").touch()
+
+    if arm_version != "2.0":
+        with pytest.raises(ValueError, match="different versions of fixturedep"):
+            install_linux_wheels(app_dir, output)
+        assert metadata.read_text() == before
+        assert sorted(path.name for path in wheels.iterdir()) == sorted([old_x86, old_arm])
+        return
+
+    install_linux_wheels(app_dir, output)
+    assert json.loads(metadata.read_text())[key]["wheel"] == [
+        {
+            "module": "fixturedep",
+            "input_file": f"wheels/py313/{new_x86}",
+            "input_file_aarch64": f"wheels/py313/{new_arm}",
+        },
+        {"module": "puredep", "input_file": "wheels/py3/puredep-1.0-py3-none-any.whl"},
+    ]
+    assert sorted(path.name for path in wheels.iterdir()) == sorted([new_x86, new_arm])
+    first_run = metadata.read_bytes()
+    install_linux_wheels(app_dir, output)
+    assert metadata.read_bytes() == first_run

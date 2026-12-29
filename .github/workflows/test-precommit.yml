@@ -17,6 +17,10 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r pre-commit/dev-requirements.txt
           pip install --force-reinstall .
+      - name: Enable Linux ARM64 wheel builds
+        uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
+        with:
+          platforms: arm64
       - name: Run Tests
         working-directory: local_hooks
         run: pytest tests
