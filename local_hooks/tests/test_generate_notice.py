@@ -59,6 +59,8 @@ def completed(command: list[str], stdout: str = "", returncode: int = 0):
         ("Requests>=2.32 # runtime HTTP client", "requests"),
         ("", None),
         ("# comment", None),
+        ("--no-index", None),
+        ("--find-links wheels", None),
     ],
 )
 def test_get_requirement_name(line: str, expected):
@@ -292,6 +294,64 @@ def test_notice_is_unchanged_when_license_collection_fails(monkeypatch, tmp_path
         generate_notice.main()
 
     assert notice_path.read_text() == "existing notice\n"
+
+
+def test_notice_reads_all_selected_wheel_members_without_installing(monkeypatch, tmp_path):
+    from zipfile import ZipFile
+
+    wheels = tmp_path / "wheels"
+    wheels.mkdir()
+    names = [
+        "demo-1.0-cp39-cp39-manylinux2014_x86_64.whl",
+        "demo-1.0-cp39-cp39-manylinux2014_aarch64.whl",
+    ]
+    for name, platform_text in zip(
+        names, ("x86 dependency terms.", "ARM dependency terms."), strict=True
+    ):
+        with ZipFile(wheels / name, "w") as archive:
+            archive.writestr(
+                "demo-1.0.dist-info/METADATA", "Name: demo\nVersion: 1.0\nLicense-Expression: MIT\n"
+            )
+            archive.writestr("demo-1.0.dist-info/licenses/LICENSE", "Shared license grant.")
+            archive.writestr("demo-1.0.dist-info/licenses/LICENSE-THIRD-PARTY", platform_text)
+            archive.writestr("demo-1.0.dist-info/licenses/NOTICE", "Shared distribution notice.")
+            archive.writestr("demo-1.0.dist-info/licenses/BSD.txt", "Named license file.")
+    (tmp_path / "app.json").write_text(
+        json.dumps(
+            {
+                "name": "Synthetic app",
+                "license": "MIT",
+                "pip39_dependencies": {
+                    "wheel": [
+                        {
+                            "input_file": f"wheels/{names[0]}",
+                            "input_file_aarch64": f"wheels/{names[1]}",
+                        }
+                    ]
+                },
+            }
+        )
+    )
+    (tmp_path / "requirements.txt").write_text('demo==1.0 ; python_version == "3.9"\n')
+    (tmp_path / "notice.d").mkdir()
+    (tmp_path / "notice.d" / "Synthetic native input.txt").write_text("Reviewable native notice.")
+    monkeypatch.setattr(sys, "argv", ["generate-notice", str(tmp_path)])
+
+    def no_install(*args, **kwargs):
+        pytest.fail("The exact bundled wheels already supply the package metadata")
+
+    monkeypatch.setattr(generate_notice, "get_python_license_info", no_install)
+    generate_notice.main()
+    notice = tmp_path / "NOTICE"
+    first = notice.read_text()
+    generate_notice.main()
+    assert notice.read_text() == first
+    assert first.count("Shared license grant.") == 1
+    assert first.count("Shared distribution notice.") == 1
+    assert first.count("Named license file.") == 1
+    assert "x86 dependency terms." in first
+    assert "ARM dependency terms." in first
+    assert "Reviewable native notice." in first
 
 
 def test_notice_is_unchanged_when_license_collection_is_empty(monkeypatch, tmp_path: Path):

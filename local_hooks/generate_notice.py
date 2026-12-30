@@ -1,27 +1,30 @@
 #!/usr/bin/env python
 
-import os
-import json
-import subprocess
-import shlex
-import re
-from dataclasses import dataclass
-from typing import Optional
-import glob
 import argparse
 import dataclasses
+import glob
 import io
+import json
 import logging
+import os
+import re
+import shlex
 import shutil
+import subprocess
 import sys
 import tempfile
+from dataclasses import dataclass
+from email.parser import BytesParser
 from pathlib import Path
-from packaging.version import Version
+from typing import Optional
+from zipfile import ZipFile
+
+import toml
 from packaging.requirements import InvalidRequirement, Requirement
 from packaging.utils import canonicalize_name
-import toml
-from local_hooks.helpers import find_uv_lock_file
+from packaging.version import Version
 
+from local_hooks.helpers import find_uv_lock_file
 
 # pip-licenses is used to query all python packages for license information
 PYTHON_LICENSE_COMMAND = "pip-licenses"
@@ -163,7 +166,7 @@ def get_legacy_vcs_distribution_name(line: str) -> Optional[str]:
 def get_requirement_name(line: str) -> Optional[str]:
     """Return the distribution name represented by one requirements line."""
     requirement_text = line.strip()
-    if not requirement_text or requirement_text.startswith("#"):
+    if not requirement_text or requirement_text.startswith(("#", "--")):
         return None
 
     if LEGACY_VCS_NAME.search(line):
@@ -314,9 +317,9 @@ def get_python_license_info(packages: list[str], requirements_path: Path):
             yield LicenseLine.make_from_pip_json(license_info)
 
 
-def get_app_json(connector_path: Path) -> tuple[str, str]:
+def load_app_manifest(connector_path: Path) -> dict:
     """
-    Get the app name and license from the app.json file.
+    Load the legacy connector manifest.
     """
     logging.info("Looking for app JSON in: %s", connector_path)
     json_files = glob.glob(os.path.join(connector_path, "*.json"))
@@ -331,14 +334,80 @@ def get_app_json(connector_path: Path) -> tuple[str, str]:
     # Read the app json and extact the name and license
     json_file_path = filtered_json_files[0]
     with open(json_file_path) as f:
-        app_keys = json.load(f)
-        app_name = app_keys["name"]
-        app_license = app_keys["license"]
-
+        manifest = json.load(f)
     logging.info("Found app JSON: %s", json_file_path)
+    return manifest
+
+
+def app_notice_header(manifest: dict) -> tuple[str, str]:
+    app_name = manifest["name"]
+    app_license = manifest["license"]
     if not app_name or not app_license:
         raise ValueError("App name or license not found in app.json")
     return app_name, app_license
+
+
+def get_app_json(connector_path: Path) -> tuple[str, str]:
+    return app_notice_header(load_app_manifest(connector_path))
+
+
+def bundled_wheel_notices(connector_path: Path, manifest: dict) -> list[LicenseLine]:
+    """Collect license text from all exact wheel selections, including ARM overrides."""
+    paths = {
+        entry[field]
+        for key, dependencies in manifest.items()
+        if re.fullmatch(r"pip[0-9]*_dependencies", key)
+        for entry in dependencies.get("wheel", [])
+        for field in ("input_file", "input_file_x86_64", "input_file_aarch64")
+        if entry.get(field, "").endswith(".whl")
+    }
+    root = connector_path.resolve()
+    distributions = {}
+    for path in sorted(paths):
+        wheel_path = (root / path).resolve()
+        if not wheel_path.is_relative_to(root):
+            raise ValueError(f"Bundled wheel path leaves connector directory: {path}")
+        with ZipFile(wheel_path) as wheel:
+            members = sorted(name for name in wheel.namelist() if not name.endswith("/"))
+            (metadata_path,) = (name for name in members if name.endswith(".dist-info/METADATA"))
+            metadata = BytesParser().parsebytes(wheel.read(metadata_path))
+            name = metadata["Name"]
+            version = metadata["Version"]
+            key = (canonicalize_name(name), Version(version))
+            _, texts = distributions.setdefault(
+                key,
+                (
+                    LicenseLine(
+                        name,
+                        metadata.get("License-Expression")
+                        or metadata.get("License")
+                        or "See license text",
+                        "",
+                        None,
+                        version,
+                        metadata.get("Home-page") or f"https://pypi.org/project/{name}/{version}/",
+                    ),
+                    {},
+                ),
+            )
+            for member in members:
+                if member.startswith(
+                    metadata_path.removesuffix("METADATA") + "licenses/"
+                ) or re.match(
+                    r"(?:licen[cs]e|notice|copying|copyright|authors)(?:[._-].*)?$",
+                    Path(member).name,
+                    re.IGNORECASE,
+                ):
+                    text = wheel.read(member).decode("utf-8-sig", errors="replace").strip()
+                    if text:
+                        texts.setdefault(text, member)
+    lines = []
+    for _, (line, texts) in sorted(distributions.items()):
+        line.license_text = (
+            "\n\n".join(f"{member}\n\n{text}" for text, member in texts.items()) or None
+        )
+        lines.append(line)
+    return lines
 
 
 def remove_trailing_whitespace(notice_file_path: Path):
@@ -421,27 +490,43 @@ def main():
         )
         return
 
-    app_name, app_license = get_app_json(connector_path)
+    manifest = load_app_manifest(connector_path)
+    app_name, app_license = app_notice_header(manifest)
     notice_file_path = connector_path / "NOTICE"
     logging.info("Creating NOTICE file at %s", Path(notice_file_path.resolve()))
 
     requirements_path = connector_path / "requirements.txt"
     packages = get_package_dependencies(requirements_path)
-    valid_packages = [package for package in packages if package not in EXCLUDED_PYTHON_PACKAGES]
-    license_lines = (
-        list(get_python_license_info(packages=valid_packages, requirements_path=requirements_path))
-        if valid_packages
-        else []
-    )
-    if valid_packages and not license_lines:
-        raise RuntimeError("Unable to collect license metadata for connector dependencies")
+    license_lines = bundled_wheel_notices(connector_path, manifest)
+    bundled = {canonicalize_name(line.package_name) for line in license_lines}
+    valid_packages = [
+        package
+        for package in packages
+        if package not in EXCLUDED_PYTHON_PACKAGES and canonicalize_name(package) not in bundled
+    ]
+    if valid_packages:
+        resolved = list(
+            get_python_license_info(packages=valid_packages, requirements_path=requirements_path)
+        )
+        if not resolved:
+            raise RuntimeError("Unable to collect license metadata for connector dependencies")
+        license_lines.extend(resolved)
+    extra_notices = sorted((connector_path / "notice.d").glob("*.txt"))
 
     rendered = io.StringIO()
     rendered.write(f"Splunk SOAR App: {app_name}\n{app_license}\n")
-    if license_lines:
+    if license_lines or extra_notices:
         rendered.write("Third Party Software Attributions:\n")
         for item in license_lines:
             item.write_line(rendered)
+        for notice in extra_notices:
+            if not notice.resolve().is_relative_to(connector_path.resolve()):
+                raise ValueError(
+                    f"Supplemental notice path leaves connector directory: {notice.name}"
+                )
+            rendered.write(
+                f"\n{LINE_SEPARATOR}\n\n{notice.stem}\n\n{notice.read_text(encoding='utf-8')}"
+            )
     content = "\n".join(line.rstrip() for line in rendered.getvalue().splitlines()).rstrip() + "\n"
 
     temporary_path = None

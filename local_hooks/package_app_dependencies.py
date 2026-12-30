@@ -8,8 +8,10 @@ a manylinux container for the target architecture https://github.com/pypa/manyli
 """
 
 import argparse
+import filecmp
 import itertools
 import json
+import logging
 import os
 import pathlib
 import random
@@ -22,8 +24,6 @@ from collections import namedtuple
 from enum import Enum, unique
 
 from packaging.utils import canonicalize_name, parse_wheel_filename
-
-import logging
 
 logging.basicConfig(
     level=logging.INFO,
@@ -295,7 +295,7 @@ def _architecture_constraints(wheel_entries):
     return "".join(constraints)
 
 
-def _copy_new_wheels(new_wheels, new_wheels_dir, app_dir):
+def _copy_new_wheels(new_wheels, new_wheels_dir, app_dir, existing_paths=()):
     """
     Copies new wheels to the wheels/ directory of the app dir.
     """
@@ -320,6 +320,24 @@ def _copy_new_wheels(new_wheels, new_wheels_dir, app_dir):
         pathlib.Path(os.path.join(app_dir, "wheels", path)).mkdir(parents=True, exist_ok=True)
 
     for whl in new_wheels:
+        if whl.platform == "any":
+            source = pathlib.Path(new_wheels_dir, whl.file_name)
+            existing = next(
+                (
+                    path
+                    for path in sorted(existing_paths)
+                    if pathlib.Path(path).name == whl.file_name
+                    and pathlib.Path(app_dir, path)
+                    .resolve()
+                    .is_relative_to(pathlib.Path(app_dir).resolve())
+                    and pathlib.Path(app_dir, path).is_file()
+                    and filecmp.cmp(source, pathlib.Path(app_dir, path), shallow=False)
+                ),
+                None,
+            )
+            if existing is not None:
+                new_wheel_paths.append(existing)
+                continue
         for cp_tag in CPythonTag:
             if whl.python_version == cp_tag.tag or cp_tag.pattern.match(whl.python_version):
                 sub_path = os.path.join(cp_tag.wheels_dir, whl.file_name)
@@ -457,8 +475,10 @@ def install_linux_wheels(app_dir, output):
             builds.append((key, x86_dir, arm_dir, list(_linux_wheel_pairs(x86_dir, arm_dir))))
 
     for key, x86_dir, arm_dir, pairs in builds:
+        if not pairs and key not in app_json.content:
+            continue
         x86_wheels = [x86 for x86, _ in pairs]
-        x86_paths = _copy_new_wheels(x86_wheels, x86_dir, app_dir)
+        x86_paths = _copy_new_wheels(x86_wheels, x86_dir, app_dir, previous_paths)
         arm_overrides = [
             arm for x86, arm in pairs if x86.platform != "any" or arm.platform != "any"
         ]
