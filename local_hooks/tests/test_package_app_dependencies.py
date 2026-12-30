@@ -3,9 +3,9 @@ import os
 import shutil
 import subprocess
 from pathlib import Path
+from uuid import uuid4
 
 import pytest
-from uuid import uuid4
 
 from local_hooks.package_app_dependencies import _should_package_pip_dependency_key
 
@@ -209,3 +209,34 @@ def test_install_linux_wheels_updates_a_pair_or_keeps_the_previous_package(tmp_p
     first_run = metadata.read_bytes()
     install_linux_wheels(app_dir, output)
     assert metadata.read_bytes() == first_run
+
+
+def test_linux_install_preserves_generic_group_without_creating_empty_runtime(tmp_path):
+    from local_hooks import package_app_dependencies as packager
+
+    app_dir = tmp_path / "app"
+    wheel_dir = app_dir / "wheels"
+    wheel_dir.mkdir(parents=True)
+    wheel = "demo-1.0-py2.py3-none-any.whl"
+    contents = b"fixture wheel bytes"
+    (wheel_dir / wheel).write_bytes(contents)
+    entry = {"module": "demo", "input_file": f"wheels/{wheel}"}
+    manifest = {
+        "python_version": "3",
+        "pip_dependencies": {"wheel": [entry]},
+        "pip39_dependencies": {"wheel": [entry]},
+    }
+    manifest_path = app_dir / "app.json"
+    manifest_path.write_text(json.dumps(manifest))
+    output = tmp_path / "output"
+    for arch in ("x86_64", "aarch64"):
+        for runtime in ("pip39_dependencies", "pip313_dependencies"):
+            (output / arch / runtime).mkdir(parents=True)
+        (output / arch / "pip39_dependencies" / wheel).write_bytes(contents)
+
+    packager.install_linux_wheels(str(app_dir), output)
+    first = manifest_path.read_bytes()
+    packager.install_linux_wheels(str(app_dir), output)
+    assert manifest_path.read_bytes() == first
+    assert json.loads(first) == manifest
+    assert list(wheel_dir.rglob("*.whl")) == [wheel_dir / wheel]
