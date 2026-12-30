@@ -25,6 +25,7 @@ from local_hooks.helpers import find_uv_lock_file
 
 # pip-licenses is used to query all python packages for license information
 PYTHON_LICENSE_COMMAND = "pip-licenses"
+PIP_LICENSES_REQUIREMENT = "pip-licenses<6"
 PYTHON_LICENSE_COMMAND_ARGS = [
     "--format=json",
     "--with-license-file",
@@ -206,9 +207,13 @@ def get_uv_tool_command() -> Optional[list[str]]:
     return None
 
 
+def command_env() -> dict[str, str]:
+    return {**os.environ, "PYTHONHASHSEED": "0"}
+
+
 def run_command(command: list[str]) -> subprocess.CompletedProcess[str]:
     logging.debug("Running command: %s", shlex.join(command))
-    return subprocess.run(command, capture_output=True, text=True)
+    return subprocess.run(command, capture_output=True, text=True, env=command_env())
 
 
 def load_license_info(command: list[str]) -> list[dict]:
@@ -230,6 +235,8 @@ def load_license_info_with_uvx(packages: list[str], requirements_path: Path) -> 
             *uv_tool_command,
             "--with-requirements",
             str(requirements_path),
+            "--from",
+            PIP_LICENSES_REQUIREMENT,
             PYTHON_LICENSE_COMMAND,
             *PYTHON_LICENSE_COMMAND_ARGS,
             "--packages",
@@ -250,7 +257,7 @@ def load_license_info_with_pip(packages: list[str], requirements_path: Path) -> 
         "-m",
         "pip",
         "install",
-        "pip-licenses",
+        PIP_LICENSES_REQUIREMENT,
     ]
     wheel_root = requirements_path.parent / "wheels"
     wheel_directories = (
@@ -418,6 +425,7 @@ def main():
             ["uv", "run", "soarapps", "manifests", "create-notice"],
             cwd=uv_lock_path.parent,
             check=True,
+            env=command_env(),
         )
         return
 

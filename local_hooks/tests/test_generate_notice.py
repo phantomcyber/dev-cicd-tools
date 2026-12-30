@@ -94,6 +94,8 @@ def test_get_python_license_info_prefers_uvx(monkeypatch, tmp_path: Path):
             "uvx",
             "--with-requirements",
             str(requirements_path),
+            "--from",
+            "pip-licenses<6",
             "pip-licenses",
             "--format=json",
             "--with-license-file",
@@ -158,7 +160,7 @@ def test_get_python_license_info_falls_back_to_current_python_pip(monkeypatch, t
             "-m",
             "pip",
             "install",
-            "pip-licenses",
+            "pip-licenses<6",
             "-r",
             str(requirements_path),
         ],
@@ -212,7 +214,7 @@ def test_pip_fallback_uses_bundled_connector_wheels(monkeypatch, tmp_path: Path)
         "-m",
         "pip",
         "install",
-        "pip-licenses",
+        "pip-licenses<6",
         "--find-links",
         str(wheel_directories[0]),
         "--find-links",
@@ -310,3 +312,58 @@ def test_notice_is_unchanged_when_license_collection_is_empty(monkeypatch, tmp_p
         generate_notice.main()
 
     assert notice_path.read_text() == "existing notice\n"
+
+
+def test_local_hooks_pins_pip_licenses_below_6():
+    requirements = distribution("local-hooks").requires or []
+
+    assert "pip-licenses<6" in requirements
+
+
+def test_command_env_sets_fixed_hash_seed(monkeypatch):
+    monkeypatch.setenv("PYTHONHASHSEED", "random")
+    monkeypatch.setenv("KEEP_ME", "yes")
+
+    env = generate_notice.command_env()
+
+    assert env["PYTHONHASHSEED"] == "0"
+    assert env["KEEP_ME"] == "yes"
+
+
+def test_run_command_uses_fixed_hash_seed(monkeypatch):
+    calls = []
+
+    def fake_run(command, **kwargs):
+        calls.append(kwargs)
+        return completed(command)
+
+    monkeypatch.setattr(generate_notice.subprocess, "run", fake_run)
+
+    generate_notice.run_command(["pip-licenses"])
+
+    assert calls[0]["env"]["PYTHONHASHSEED"] == "0"
+
+
+def test_sdk_notice_generation_uses_fixed_hash_seed(monkeypatch, tmp_path: Path):
+    uv_lock_path = tmp_path / "uv.lock"
+    uv_lock_path.write_text("")
+    calls = []
+
+    monkeypatch.setattr(generate_notice, "find_uv_lock_file", lambda _path: uv_lock_path)
+    monkeypatch.setattr(
+        generate_notice,
+        "get_sdk_version_from_lock",
+        lambda _path: generate_notice.Version("10.1.1"),
+    )
+    monkeypatch.setattr(
+        generate_notice.subprocess,
+        "run",
+        lambda command, **kwargs: calls.append((command, kwargs)),
+    )
+    monkeypatch.setattr(sys, "argv", ["generate_notice.py", str(tmp_path)])
+
+    generate_notice.main()
+
+    command, kwargs = calls[0]
+    assert command == ["uv", "run", "soarapps", "manifests", "create-notice"]
+    assert kwargs["env"]["PYTHONHASHSEED"] == "0"

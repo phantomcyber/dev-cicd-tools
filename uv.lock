@@ -462,7 +462,7 @@ requires-dist = [
     { name = "lxml", specifier = ">=6.1.0" },
     { name = "mdformat" },
     { name = "packaging", specifier = ">=24.2" },
-    { name = "pip-licenses" },
+    { name = "pip-licenses", specifier = "<6" },
     { name = "requests", specifier = ">=2.33.0" },
     { name = "splunk-soar-sdk", specifier = ">=3.29.0" },
     { name = "toml" },
